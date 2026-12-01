@@ -1,8 +1,8 @@
 """
-XMU Tronclass 全自动签到脚本
+XMU 数字码提取器 v1.3.0
 - xmulogin 纯 API CAS 登录（无浏览器，稳定）
 - Cookie 持久化（重启免登录）
-- 数字签到：API 直接抓码 → 提交
+- 数字码：接收实时推送，兼容详情/课表回退；按现有规则提交并回查结果
 - GPS 签到：两条线三角定位自动算坐标 → 提交
   提交后按名单里本人那条 rollcall_status 确认是否真签上（不是看点名状态）
 - 签到门控：等班里已签超过 1/4 或超过 20 人再签（避免第一个签）
@@ -13,7 +13,7 @@ XMU Tronclass 全自动签到脚本
 - GET /api/course/{id}/student/{sid}/rollcalls 的 status 是「本人在该次点名里
   的状态」：未签 = absent，签上 = on_call_fine；列表不返回 end_time
 - GET /api/rollcall/{id}/student_rollcalls 顶层的 status 是「点名本身的状态」：
-  in_progress / finished 等；数字码和结束时间从这里取
+  in_progress / finished 等；此接口用于状态核对及兼容取码，可能不下发数字码
 
 用法:
   $env:STUDENT_ID="你的学号"
@@ -94,7 +94,7 @@ GPS_DISTANCE_TOLERANCE = 5.0
 # 未知状态最大重试次数（超出后视为终端，不再重试）
 MAX_UNKNOWN_RETRIES = 10
 
-# 数字码诊断：rid → 最近一次 students-detail 原始响应；拿不到码时落盘一次
+# 数字码诊断仅保留字段状态和计数；变量名保留兼容，不保存原始响应或码值。
 LAST_DETAIL_RAW = {}
 _CODE_MISSING_DUMPED = set()
 # 数字码备用通道（课表日期接口）缓存与诊断
@@ -112,9 +112,10 @@ def record_ok(rtype, course, detail):
         recs = []
         if RECORD_FILE.exists():
             recs = json.loads(RECORD_FILE.read_text(encoding="utf-8"))
+        safe_detail = "数字码不写入记录" if rtype == "数字" else detail
         recs.append({
             "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "type": rtype, "course": course, "detail": detail,
+            "type": rtype, "course": course, "detail": safe_detail,
         })
         RECORD_FILE.write_text(json.dumps(recs[-200:], ensure_ascii=False), encoding="utf-8")
     except Exception:
@@ -256,12 +257,15 @@ def get_courses(session):
 def get_rollcalls(course_id, session, student_id):
     url = f"{BASE_URL}/api/course/{course_id}/student/{student_id}/rollcalls?page=1&page_size=20"
     r = session.get(url, timeout=10)
+    r.raise_for_status()
     data = r.json()
     if isinstance(data, list):
         return data
     if isinstance(data, dict):
-        return data.get("rollcalls", data.get("data", []))
-    return []
+        rows = data.get("rollcalls", data.get("data"))
+        if isinstance(rows, list):
+            return rows
+    raise ValueError("签到列表格式异常")
 
 
 def answer_number(rollcall_id, code, session):
@@ -271,7 +275,7 @@ def answer_number(rollcall_id, code, session):
         r = session.put(url, json=payload, timeout=10)
         return r.status_code == 200
     except Exception as e:
-        print(f"  [X] 提交签到失败: {e}")
+        print(f"  [X] 提交签到失败: {type(e).__name__}")
         return False
 
 
@@ -286,25 +290,30 @@ def get_rollcall_detail(rollcall_id, session):
         r = session.get(url, timeout=10)
         data = r.json()
         if isinstance(data, dict):
-            # 留一份原始响应（剔除名单大数组）供取码失败时诊断
+            # 固定字段摘要不包含数字码、名单或其他原始响应内容。
             LAST_DETAIL_RAW[rollcall_id] = {
-                k: v for k, v in data.items() if k != "student_rollcalls"
+                "_http_status": r.status_code,
+                "_n_students": len(data.get("student_rollcalls") or []),
+                "number_code_present": "number_code" in data,
+                "number_code_state": (
+                    "missing" if "number_code" not in data else
+                    "null" if data["number_code"] is None else
+                    "empty" if data["number_code"] == "" else "present"
+                ),
+                "status_present": "status" in data,
+                "end_time_present": data.get("end_time") is not None,
             }
-            LAST_DETAIL_RAW[rollcall_id]["_http_status"] = r.status_code
-            LAST_DETAIL_RAW[rollcall_id]["_n_students"] = len(
-                data.get("student_rollcalls") or [])
         return data.get("number_code"), data.get("status"), data.get("end_time")
     except Exception as e:
-        print(f"  [X] 读取点名详情失败: {e}")
+        print(f"  [X] 读取点名详情失败: {type(e).__name__}")
         return None, None, None
 
 
 def get_number_code_from_timetable(rollcall_id, course_id, rollcall_time, session):
     """数字码备用通道：GET /api/timetable_rollcalls?course_ids=..&rollcall_date=..
 
-    2026-10-10 起 /api/rollcall/{id}/student_rollcalls 不再返回 number_code，
-    课程页改用这个日期接口（前端 getTimeTableRollcalls）。rollcall_date 取
-    rollcall_time 的 UTC 日期（已用多场历史点名回验）。返回码字符串或 None。
+    保留课程页 getTimeTableRollcalls 的兼容取码路径；此接口也可能返回空码。
+    rollcall_date 沿用 rollcall_time 的 UTC 日期。返回码字符串或 None。
     """
     cached = TIMETABLE_CODE_CACHE.get(rollcall_id)
     if cached:
@@ -688,7 +697,7 @@ def dashboard(courses, seen_count, query_count, start_time, events):
 
     for line in [
         "",
-        "XMU Tronclass 全自动签到",
+        "XMU 数字码提取器 v1.3.0",
         sep,
         f"时间: {t}    运行: {rt}",
         f"课程: {len(courses)} 门    查询: {query_count} 次",
@@ -714,175 +723,10 @@ def dashboard(courses, seen_count, query_count, start_time, events):
 # ============================================================
 
 def main_loop():
-    # 1. 登录
-    session, student_id = do_login()
-    if not session or not student_id:
-        print("[错误] 登录失败")
-        return False
-
-    # 2. 获取课程
-    courses = get_courses(session)
-    if not courses:
-        print("[错误] 获取课程列表失败")
-        return False
-    course_names = {
-        c["id"]: c.get("display_name") or c.get("name") or "?"
-        for c in courses
-    }
-    print(f"[课程] 共 {len(courses)} 门")
-
-    # 3. 监控循环
-    seen = set()                # 已处理终端 / 已成功签到的 rid
-    unknown_retries = {}        # rid → 未知状态重试次数
-    gate_since = {}             # rid → 首次进入门控的时间戳（计算等待时长）
-    last_wait_msg = {}          # rid → 上条 [WAIT] 消息（人数有变化才再报）
-    events = []
-    query_count = 0
-    start_time = time.time()
-    last_poll = 0
-
-    dashboard(courses, len(seen), query_count, start_time, events)
-
-    while True:
-        now = time.time()
-
-        # 每隔 INTERVAL 秒轮询一次课程
-        if now - last_poll >= INTERVAL:
-            for c in courses:
-                cid = c["id"]
-                name = course_names.get(cid, "?")
-                try:
-                    rollcalls = get_rollcalls(cid, session, student_id)
-                except Exception as e:
-                    print(f"[!] 获取 {name} 签到列表失败: {e}")
-                    continue
-
-                query_count += 1
-
-                for rc in rollcalls:
-                    rid = rc.get("id") or rc.get("rollcall_id")
-                    if not rid or rid in seen:
-                        continue
-
-                    # 本人状态一律看课程列表这条的 status（未签 = absent、
-                    # 签上 = on_call_fine）；详情接口只用来取数字码和结束时间。
-                    # ⚠️ 详情顶层 status 是点名级状态（in_progress / finished），
-                    # 拿它判「还要不要接着处理」会把已签上的报成失败。
-                    is_num = rc.get("is_number") and not rc.get("is_radar")
-                    is_radar = bool(rc.get("is_radar"))
-                    code = end_time = None
-                    if is_num or is_radar:
-                        try:
-                            code, _, end_time = get_rollcall_detail(rid, session)[:3]
-                        except Exception:
-                            code = end_time = None
-                    status = rc.get("status") if (is_num or is_radar) else None
-
-                    # 终端状态 → 标记已处理，不再重试
-                    if _is_terminal(status, end_time):
-                        seen.add(rid)
-                        continue
-
-                    # 列表里连本人状态都没有（列表接口异常）→ 限次重试。
-                    # 注意详情接口失败不影响该判断：数字码/结束时间下轮再取。
-                    if status is None:
-                        retries = unknown_retries.get(rid, 0)
-                        if retries >= MAX_UNKNOWN_RETRIES:
-                            seen.add(rid)
-                            events.append(
-                                f"[GIVEUP] {name} 状态获取连续失败 {retries} 次，放弃"
-                            )
-                            unknown_retries.pop(rid, None)
-                        else:
-                            unknown_retries[rid] = retries + 1
-                        continue
-
-                    # 非标准 status（不在已知终端/活跃列表）→ 打印并继续尝试签到
-                    if status not in TERMINAL_STATUSES and status not in ACTIVE_STATUSES:
-                        events.append(
-                            f"[?] {name} 未知状态值: '{status}'，仍尝试签到"
-                        )
-
-                    # 可以尝试签到
-                    rtype = rollcall_label(rc)
-
-                    # 签到门控：等班里先签的人够多再签，避免总是第一个签。
-                    # 等待期间 [NEW] 只报一次，[WAIT] 只在人数变化时报，防止刷屏。
-                    if rc.get("is_number") or rc.get("is_radar"):
-                        now_ts = time.time()
-                        since = gate_since.setdefault(rid, now_ts)
-                        if since == now_ts:
-                            events.append(f"[NEW] {name} ({rtype})")
-                        need_wait, gate_msg = checkin_gate(rid, session, now_ts - since)
-                        if need_wait:
-                            if gate_msg != last_wait_msg.get(rid):
-                                events.append(f"[WAIT] {name} {gate_msg}")
-                                last_wait_msg[rid] = gate_msg
-                            continue
-                        gate_since.pop(rid, None)
-                        last_wait_msg.pop(rid, None)
-                        if gate_msg:
-                            events.append(f"[GO] {name} {gate_msg}")
-                    else:
-                        events.append(f"[NEW] {name} ({rtype})")
-
-                    if rc.get("is_number") and not rc.get("is_radar"):
-                        if not code:
-                            # 旧详情接口已不再稳定提供数字码，走课表日期接口备用通道
-                            code = get_number_code_from_timetable(
-                                rid, cid, rc.get("rollcall_time"), session)
-                        if code:
-                            ok = answer_number(rid, code, session)
-                            if ok:
-                                seen.add(rid)
-                                record_ok("数字", name, f"码={code}")
-                                events.append(f"[OK] 数字 {name} 码={code}")
-                            else:
-                                events.append(f"[FAIL] 数字 {name} 提交失败，将重试")
-                        else:
-                            events.append(f"[!] {name} 签到码暂未获取，将重试")
-                            # 诊断取证：每个 rid 只落盘一次当时的原始详情响应
-                            if rid not in _CODE_MISSING_DUMPED:
-                                _CODE_MISSING_DUMPED.add(rid)
-                                try:
-                                    dump = {
-                                        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                        "course": name,
-                                        "rid": rid,
-                                        "list_item": {
-                                            k: v for k, v in rc.items()
-                                            if not isinstance(v, (list, dict))
-                                        },
-                                        "detail_raw": LAST_DETAIL_RAW.get(rid),
-                                        "timetable_raw": LAST_TIMETABLE_RAW.get(rid),
-                                    }
-                                    with open(SESSION_FILE.parent / "code_missing_diag.json",
-                                              "a", encoding="utf-8") as f:
-                                        f.write(json.dumps(dump, ensure_ascii=False) + "\n")
-                                except Exception:
-                                    pass
-
-                    elif rc.get("is_radar"):
-                        ok, lat, lon = answer_radar_auto(rid, session)
-                        if ok:
-                            seen.add(rid)
-                            record_ok("GPS", name, f"({lat:.4f}, {lon:.4f})")
-                            events.append(f"[OK] GPS {name} ({lat:.4f}, {lon:.4f})")
-                        else:
-                            events.append(f"[FAIL] GPS {name} 将重试")
-
-                    else:
-                        events.append(f"[!] {name} 不支持的签到类型")
-                        seen.add(rid)  # 不支持的类型，无法处理
-
-            last_poll = now
-
-        # 限制 events 长度，防止内存泄漏
-        if len(events) > 200:
-            events = events[-100:]
-
-        dashboard(courses, len(seen), query_count, start_time, events)
-        time.sleep(1)
+    # Reuse all existing login, cookie, numeric-code, gate and GPS helpers.
+    from types import SimpleNamespace
+    from checkin_service import Service
+    return Service(SimpleNamespace(**globals())).run()
 
 
 # ============================================================
@@ -891,9 +735,9 @@ def main_loop():
 
 def main():
     print()
-    print(f"  XMU Tronclass 全自动签到 v1.1")
+    print("  XMU 数字码提取器 v1.3.0")
     print(f"  {'=' * 46}")
-    print(f"  学号: {STUDENT_ID}")
+    print("  账号: 已从现有环境载入")
     print(f"  登录: xmulogin 纯 API (无浏览器)")
     print(f"  {'=' * 46}")
 
@@ -934,4 +778,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    from xmu_runtime import configure_logging, worker_guard
+    with worker_guard(Path(__file__).resolve().parent):
+        configure_logging(Path(__file__).resolve().parent)
+        main()

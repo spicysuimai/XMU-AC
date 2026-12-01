@@ -1,25 +1,81 @@
-# Session / credentials — contains real auth tokens, never commit
-auto_checkin_session.json
+# Credentials and authenticated session snapshots
+.env
+.env.*
+!.env.example
 creds.env
-auto_checkin.pid
-checkin.log
-checkin.log.*
-checkin.log.bak-*
-start_trace.txt
-checkin_record.json
-code_missing_diag.json
+creds.*
+auth.json
+credentials.json
+secrets.json
+*_session.json
+cookie*.json
+cookies*.json
+*_cookies.json
+*.cookie
+*.cookies
+*.pem
+*.key
+observer-config.json
+config.local.*
+settings.local.json
 
-# Python
+# Private numeric candidates, state, receipts and diagnostics
+*candidate*.json
+*candidate*.json.*
+*_state.json
+*_status.json
+status.json
+*_alerts.json
+*_record.json
+*_records.json
+code_missing_diag.json
+*.jsonl
+*.jsonl.*
+*.pid
+*.lock
+*.tmp
+*.log
+*.log.*
+start_trace.txt
+STOP
+data/
+state/
+runtime/
+private_number_push/
+_backups/
+number_push_candidates.invalid
+logs/
+log/
+.cache/
+
+# Local deployment, evidence and backups must not become public source
+backup/
+backups/
+staging/
+vendor/
+deployment-audit/
+evidence/
+investigations/
+*.bak
+*.bak-*
+*.before
+*.orig
+*.zip
+
+# Python environments and generated files
 .venv/
 venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+build/
+dist/
 
-# IDE
+# Editor and OS files
 .vscode/
 .idea/
-
-# OS
 .DS_Store
 Thumbs.db

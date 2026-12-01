@@ -1,55 +1,52 @@
-# XMU Tronclass 全自动签到
+# XMU 数字码提取器
 
-厦门大学畅课（Tronclass）全自动签到脚本。支持数字签到和 GPS 签到（三角定位自动算坐标）。
+厦门大学畅课（TronClass）数字码提取与考勤处理工具。v1.3.0 接收平台实时推送的数字码，按现有规则提交，并回查本人考勤结果；保留原有 GPS、二维码处理和控制面板。
 
-基于 [ch-z-hc/XMU-AC](https://github.com/ch-z-hc/XMU-AC) 的分支，吸收上游修复之外，额外包含：
+## 工作流程
 
-- **签到门控**：等班里已签人数超过全班 1/4 或超过 20 人才签（避免总是第一个签）；
-  保底：拿不到名单 / 等待超 120s / 距结束不足 30s 直接签。
-- **数字码双通道取码**（2026-10 服务端改动适配）：数字码优先从点名详情接口取；
-  取不到时自动改走课表日期接口 `GET /api/timetable_rollcalls`（按点名时间的 UTC 日期查询）。
-- **防环境代理劫持**：会话强制直连（`trust_env=False`），避免残留的失效系统代理
-  把请求拦成 ProxyError（曾导致重启后连登录都失败）。
-- **Cookie 载入修复**：忽略快照里的过期时间戳（服务端滑动续期，是否存在由服务端判定）。
-- **控制面板** `control_panel.py`：查看状态 / 最近签到事件 / 启停签到进程。
-- **看门狗** `xmu_watchdog.bat` + 计划任务：进程崩溃 15 秒自动拉起。
+1. 复用已有登录会话，连接 `/schoolTimeTable` Socket.IO 命名空间，监听 `number_rollcall_start`。
+2. 只接收同一事件中属于本人课程的 `course_id`、`rollcall_id` 和严格四位 ASCII 数字字符串 `number_code`，保留前导零。`student_answer_rollcall` 不作为数字码来源。
+3. 候选码进入本地私有短期缓存，最长保留 30 分钟，最多 10 条；过期或收到可确认归属的结束事件后清理。缓存只表示收到了候选码，不代表平台已接受提交。
+4. 按课程与签到 ID 匹配候选，核对当前活动及本人状态，再按原有等待规则提交。详情和课表日期接口保留为兼容回退；它们可能正常返回 HTTP 200，但 `number_code` 仍为空。
+5. 提交后回查平台名单，只有本人条目的 `rollcall_status == on_call_fine` 才记为成功。收到数字码、HTTP 200 或本地提交记录均不能单独代替结果确认。
 
-## 使用
+**程序需要在签到发起时保持在线。** 推送不是历史查询接口，离线、断连或启动较晚可能错过发起事件；重连、重启不能保证补回已经错过的数字码。取码失败或结果未确认时会保留提醒，需要及时查看平台。
+
+现有等待规则保持不变：先观察已签人数，超过全班四分之一或超过 20 人时放行；等待超过 120 秒、接近结束或无法取得人数时按既有保底逻辑处理。
+
+## 运行
+
+需要 Python 3 和项目依赖：
 
 ```powershell
-# 1. 安装依赖
-pip install -r requirements.txt
-
-# 2. 运行
+python -m pip install -r requirements.txt
 python auto_checkin.py
 ```
 
-首次运行会提示输入学号和密码，后续通过 Cookie 持久化自动登录。也可通过环境变量传入：
+首次运行按提示输入账号和密码，后续复用本机会话。后台运行沿用现有环境变量或本地凭据配置；支持 `STUDENT_ID`、`PASSWORD`。请勿把账号、密码、Cookie 或运行记录写入源代码或提交到仓库。
+
+控制面板：
 
 ```powershell
-$env:STUDENT_ID = "学号"
-$env:PASSWORD = "密码"
-python auto_checkin.py
+python control_panel.py
 ```
 
-### 离线测试
+为兼容已有快捷方式、启动器和计划任务，入口文件仍为 `auto_checkin.py`，原有运行文件名也保持兼容。升级前应保留本机状态和记录，避免把已处理活动当作新活动重复提交。
+
+## 数据与结果
+
+- 数字码只进入受限的本地候选缓存和提交过程，普通日志、状态快照与异常输出不应包含码值。
+- 候选缓存、凭据、Cookie、运行状态、日志及备份均不属于源码，已列入 `.gitignore`。发布或共享时仍需检查实际文件清单；忽略规则不会移除历史上已经跟踪的文件。
+- 本地 `checkin_record.json` 是脚本的确认历史；手动操作、其他客户端或教师修改可能使它与平台当前状态不同。最终以平台本人考勤状态为准。
+- 整个服务包含获取数字码、提交及结果回查。请按实际功能管理运行权限，启动前确认本机账号和课程范围。
+
+## 验证与来源
+
+仓库包含不联网的模拟测试，用于验证事件关联、候选过期、去重、状态回查和失败处理。离线测试不代表未来每次平台活动都能取码或提交成功。
 
 ```powershell
-python tests/test_gate.py   # 32 项门控/计数/状态判定用例，不联网
+python -m unittest discover -v
+python tests/test_gate.py
 ```
 
-## 接口口径备忘（实测）
-
-- 课程列表 `GET /api/course/{cid}/student/{sid}/rollcalls`：`status` 是**本人**状态
-  （未签 = absent、签上 = on_call_fine）；`end_time` 恒为 None。
-- 点名详情 `GET /api/rollcall/{id}/student_rollcalls`：顶层 `status` 是**点名本身**
-  （in_progress / finished）；名单里 `rollcall_status == on_call_fine` 才计入已签人数。
-  ⚠️ 2026-10-10 起该接口的 `number_code` 恒为 null（服务端不再下发）。
-- **数字码**：`GET /api/timetable_rollcalls?course_ids={cid}&rollcall_date={YYYY-MM-DD}`，
-  `rollcall_date` 取点名时间（`rollcall_time`）的 **UTC 日期**；返回记录内含
-  `number_code`，点名结束后仍保留。参数须为单值/重复参数，数组形式返回空。
-- QR 签到（`type=qr_rollcall`）无法自动化：token 为服务端密钥哈希，学生端不提供接口。
-
-## 声明
-
-本项目仅供技术交流与学习，请勿用于非法用途。
+项目基于 [ch-z-hc/XMU-AC](https://github.com/ch-z-hc/XMU-AC) 继续维护。第三方代码来源与许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
